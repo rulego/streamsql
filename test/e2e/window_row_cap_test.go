@@ -11,6 +11,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 窗口触发的完成时机随负载波动（CI 在 -race 下灌几千行会跨多个滚动窗口），
+// 固定 sleep 后断言会偶发少一行；等不变量成立再断言，超时则落到原断言给出实际值。
+func pollUntil(t *testing.T, timeout time.Duration, probe func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if probe() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // 窗口行缓冲触顶后丢行会让聚合结果只覆盖窗口的一部分（COUNT 少报），
 // 这件事必须能从 metrics 看到，否则用户只看到 COUNT 偏小、无从判断原因。
 func TestWindowRowCap_IsObservableViaMetrics(t *testing.T) {
@@ -40,7 +53,15 @@ func TestWindowRowCap_IsObservableViaMetrics(t *testing.T) {
 	for i := 0; i < rows; i++ {
 		ssql.Emit(map[string]any{"deviceId": "d1", "v": float64(i)})
 	}
-	time.Sleep(900 * time.Millisecond)
+	pollUntil(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		counted := 0.0
+		for _, c := range counts {
+			counted += c
+		}
+		return int(counted)+int(ssql.Stream().GetStats()[stream.WindowRowsDroppedCount]) == rows
+	})
 
 	stats := ssql.Stream().GetStats()
 	dropped := stats[stream.WindowRowsDroppedCount]
@@ -89,7 +110,11 @@ func TestWindowRowCap_NoneWhenWithinCap(t *testing.T) {
 	for i := 0; i < rows; i++ {
 		ssql.Emit(map[string]any{"deviceId": "d1", "v": float64(i)})
 	}
-	time.Sleep(900 * time.Millisecond)
+	pollUntil(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return int(total) == rows
+	})
 
 	stats := ssql.Stream().GetStats()
 	assert.Zero(t, stats[stream.WindowRowsDroppedCount], "上限内不应有丢弃计数")
@@ -122,7 +147,11 @@ func TestWindowRowCap_DefaultIsUnbounded(t *testing.T) {
 	for i := 0; i < rows; i++ {
 		ssql.Emit(map[string]any{"v": float64(i)})
 	}
-	time.Sleep(900 * time.Millisecond)
+	pollUntil(t, 10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return int(total) == rows
+	})
 
 	stats := ssql.Stream().GetStats()
 	assert.Zero(t, stats[stream.WindowRowsDroppedCount],
