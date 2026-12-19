@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rulego/streamsql"
 	"github.com/stretchr/testify/assert"
@@ -127,4 +128,50 @@ func TestAnalytic_Hysteresis_ChangedColEdge(t *testing.T) {
 	}
 	// 翻转点：79→81(off→on)、79→77(on→off)、77→80(off→on)，共 3 次边沿
 	require.Len(t, outs, 3)
+}
+
+// 第 4 参为数值 = 进入延时（秒）：持续满才进 on，退出不受延时影响。
+func TestAnalytic_Hysteresis_Delay(t *testing.T) {
+	ssql := streamsql.New()
+	require.NoError(t, ssql.Execute("SELECT hysteresis(temp, 80, 78, 1) AS alarm FROM stream"))
+	defer ssql.Stop()
+
+	r1, err := ssql.EmitSync(map[string]any{"temp": 82})
+	require.NoError(t, err)
+	assert.Equal(t, false, r1["alarm"], "首条满足仅开始计时")
+	time.Sleep(1100 * time.Millisecond)
+	r2, err := ssql.EmitSync(map[string]any{"temp": 82})
+	require.NoError(t, err)
+	assert.Equal(t, true, r2["alarm"], "持续满 1s 才进 on")
+	r3, err := ssql.EmitSync(map[string]any{"temp": 70})
+	require.NoError(t, err)
+	assert.Equal(t, false, r3["alarm"], "跌破恢复线立即退出，不受延时影响")
+}
+
+// 延时 + 中途跌破重新计时：跌破前累计清零，重计满才进。
+func TestAnalytic_Hysteresis_DelayResetOnDip(t *testing.T) {
+	ssql := streamsql.New()
+	require.NoError(t, ssql.Execute("SELECT hysteresis(temp, 80, 78, 1) AS alarm FROM stream"))
+	defer ssql.Stop()
+
+	_, _ = ssql.EmitSync(map[string]any{"temp": 82}) // 开始计时
+	time.Sleep(600 * time.Millisecond)
+	_, _ = ssql.EmitSync(map[string]any{"temp": 76}) // 跌破 enter，计时清零
+	_, _ = ssql.EmitSync(map[string]any{"temp": 82}) // 重新计时
+	r1, _ := ssql.EmitSync(map[string]any{"temp": 82})
+	assert.Equal(t, false, r1["alarm"], "重计未满保持 off")
+	time.Sleep(1100 * time.Millisecond)
+	r2, _ := ssql.EmitSync(map[string]any{"temp": 82})
+	assert.Equal(t, true, r2["alarm"], "重计满 1s 才进")
+}
+
+// 数值第 4 参之后，第 5 参是 initial。
+func TestAnalytic_Hysteresis_DelayWithInitial(t *testing.T) {
+	ssql := streamsql.New()
+	require.NoError(t, ssql.Execute("SELECT hysteresis(temp, 80, 78, 1, true) AS alarm FROM stream"))
+	defer ssql.Stop()
+
+	r, err := ssql.EmitSync(map[string]any{"temp": 79})
+	require.NoError(t, err)
+	assert.Equal(t, true, r["alarm"], "initial=on，迟滞区保持")
 }

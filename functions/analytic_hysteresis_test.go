@@ -1,7 +1,9 @@
 package functions
 
 import (
+	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -93,6 +95,118 @@ func TestHysteresisFunction_ScalarDisabled(t *testing.T) {
 	f := NewHysteresisFunction()
 	_, err := f.Execute(nil, []any{1, 80, 78})
 	assert.Error(t, err)
+}
+
+// newTimedState 带可控时钟的状态，返回的函数把时钟拨快 sec 秒，免去真实 sleep。
+func newTimedState() (*hysteresisState, func(sec float64)) {
+	s := &hysteresisState{}
+	cur := time.Unix(0, 0)
+	s.now = func() time.Time { return cur }
+	return s, func(sec float64) { cur = cur.Add(time.Duration(sec * float64(time.Second))) }
+}
+
+// 进入需持续满 delaySec：首条满足只开始计时，未满保持 off，满了才进 on。
+func TestHysteresisState_DelayEnterHolds(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}), "首条满足仅开始计时")
+	adv(5)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}), "持续 5s 未满 10s")
+	adv(5)
+	assert.Equal(t, true, s.Apply([]any{82, 80, 78, 10}), "累计 10s 满，进 on")
+}
+
+// 中途跌破 enter 重新计时：跌破前的累计清零，重计满才进。
+func TestHysteresisState_DelayResetOnDip(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10})) // 开始计时
+	adv(6)
+	assert.Equal(t, false, s.Apply([]any{76, 80, 78, 10}), "跌破 enter 不进") // 计时清零
+	adv(9)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}), "重新开始计时，9s 前的累计已清零")
+	adv(10)
+	assert.Equal(t, true, s.Apply([]any{82, 80, 78, 10}), "重计满 10s 才进")
+}
+
+// 迟滞区（enter 与 exit 之间）也算未达 enter，同样重新计时。
+func TestHysteresisState_DelayResetInDeadband(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10})) // 开始计时
+	adv(8)
+	assert.Equal(t, false, s.Apply([]any{79, 80, 78, 10}), "79 在迟滞区，未满不进且清零计时")
+	adv(9)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}), "9s 前的累计不应计入")
+	adv(1)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}), "仅 1s 未满")
+	adv(9)
+	assert.Equal(t, true, s.Apply([]any{82, 80, 78, 10}), "累计 10s 满")
+}
+
+// 退出路径不受延时影响：进 on 后跌破恢复线立即回 off。
+func TestHysteresisState_DelayExitImmediate(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 10}))
+	adv(10)
+	assert.Equal(t, true, s.Apply([]any{82, 80, 78, 10}))
+	assert.Equal(t, false, s.Apply([]any{70, 80, 78, 10}), "跌破恢复线立即退出")
+}
+
+// 下越限镜像：≤enter 持续满才进 on，≥exit 立即退出。
+func TestHysteresisState_DelayLowerLimit(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{10, 10, 15, 10}), "跌入下限仅开始计时")
+	adv(10)
+	assert.Equal(t, true, s.Apply([]any{10, 10, 15, 10}), "持续满 10s 进 on")
+	assert.Equal(t, false, s.Apply([]any{16, 10, 15, 10}), "升破恢复线立即退出")
+}
+
+// delaySec=0（含负数）等价原三参行为。
+func TestHysteresisState_DelayZeroEquivalent(t *testing.T) {
+	base := &hysteresisState{}
+	zero := &hysteresisState{}
+	neg := &hysteresisState{}
+	cases := []any{79, 80, 79, 78, 77, 80, 70}
+	for _, c := range cases {
+		want := base.Apply([]any{c, 80, 78})
+		assert.Equal(t, want, zero.Apply([]any{c, 80, 78, 0}), "delay=0 val=%v", c)
+		assert.Equal(t, want, neg.Apply([]any{c, 80, 78, -3}), "delay<0 val=%v", c)
+	}
+}
+
+// 小数秒延时按处理时刻差比较。
+func TestHysteresisState_DelayFractional(t *testing.T) {
+	s, adv := newTimedState()
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 0.5}))
+	adv(0.4)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, 0.5}), "400ms 未满 500ms")
+	adv(0.1)
+	assert.Equal(t, true, s.Apply([]any{82, 80, 78, 0.5}), "500ms 满")
+}
+
+// 延时超出 time.Duration 范围（约 292 年）或为 NaN 时永不放行：直接换算会溢出成负值，
+// 第二行就进 on。
+func TestHysteresisState_DelayOutOfRange(t *testing.T) {
+	for _, d := range []float64{1e11, math.Inf(1), math.NaN()} {
+		s, adv := newTimedState()
+		assert.Equal(t, false, s.Apply([]any{82, 80, 78, d}), "delay=%v 首行只开始计时", d)
+		adv(3600 * 24 * 365)
+		assert.Equal(t, false, s.Apply([]any{82, 80, 78, d}), "delay=%v 一年后仍不放行", d)
+	}
+
+	// 范围内的最大值照常计时
+	s, adv := newTimedState()
+	maxSec := float64(math.MaxInt64 / time.Second)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, maxSec}))
+	adv(3600 * 24 * 365)
+	assert.Equal(t, false, s.Apply([]any{82, 80, 78, maxSec}))
+}
+
+// 第 4 参布尔仍是 initial；第 4 参为数值时第 5 参才是 initial。
+func TestHysteresisState_DelayLegacyInitialBool(t *testing.T) {
+	s := &hysteresisState{}
+	assert.Equal(t, true, s.Apply([]any{79, 80, 78, true}), "第 4 参布尔 = initial")
+	assert.Equal(t, false, s.Apply([]any{70, 80, 78, true}))
+	s2 := &hysteresisState{}
+	assert.Equal(t, true, s2.Apply([]any{79, 80, 78, 10, true}), "delay+initial=on，迟滞区保持")
 }
 
 // SR 锁存：默认 setPriority=true（置位优先）。
